@@ -4,7 +4,11 @@ This is the codebase of our technique aimed at obfuscating quantum circuits.
 
 # Background
 
-The technique is aimed at protecting quantum circuits from adversaries. Scheme works by appending random gates to the end of original circuits. These gates could be any gate except Hadamard gate and/or its controlled versions. This would totally corrupt the functionality of the circuit. The added gates are indexed to form a key, which is then used to restore the functionality of the circuit.
+The technique is aimed at protecting quantum circuits from adversaries. The scheme appends random gates to the original circuit and indexes them to form a key, which is then used to restore the measured output classically.
+
+Hadamard gates are supported through auxiliary qubits. `QCircuit.encrypt()` accepts a `max_additional_qubits` parameter with a default of `1`. Each selected Hadamard creates and prepares one auxiliary qubit, and all Hadamards are placed before the remaining obfuscation gates. The subsequent X, CX, SWAP, CCX, CSWAP, and S gates may use both the effective original qubits and the auxiliaries.
+
+`QCircuit.decrypt()` returns `(decrypted_bitstring, auxiliary_positions)`. The decrypted bitstring retains the auxiliary measurements, while `auxiliary_positions` contains their zero-based positions in that string so callers can remove them when only the original output is needed.
 
 # Implementation details
 

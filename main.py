@@ -4,6 +4,10 @@ from imports import *
 class QCircuit:
     def __init__(self, *args, from_qasm=True):
         self.qc = args[0] if from_qasm else QuantumCircuit(*args)
+        self.original_num_qubits = self.qc.num_qubits
+        self.additional_qubit_indices: set[int] = set()
+        self._non_h_obfuscation_applied = False
+        self._last_measured_qubits: list[int] | None = None
         self.gate_mappings = {
             "X": self.qc.x,
             "Y": self.qc.y,
@@ -27,6 +31,7 @@ class QCircuit:
             3: "CCX",
             4: "CSWAP",
             5: "S",
+            6: "H",
         }
 
         self.qubit_count = {
@@ -36,6 +41,7 @@ class QCircuit:
             "CCX": 3,
             "CSWAP": 3,
             "S": 1,
+            "H": 1,
         }
 
     @classmethod
@@ -54,63 +60,146 @@ class QCircuit:
     def to_qasm3(self, file_name: str):
         write_qasm3(self.qc, file_name)
 
-    def encrypt(self, key_size: int, effective_qubits: int = -1) -> str:
+    def encrypt(
+        self,
+        key_size: int,
+        effective_qubits: int = -1,
+        max_additional_qubits: int = 1,
+    ) -> str:
+        if max_additional_qubits < 0:
+            raise ValueError("max_additional_qubits cannot be negative")
+
+        if len(self.additional_qubit_indices) > max_additional_qubits:
+            raise ValueError("There are more additional qubits than permitted!")
+
         rem = key_size
-        key = []
         if effective_qubits == -1:
-            effective_qubits = self.qc.num_qubits
+            effective_qubits = self.original_num_qubits
+
+        if not 0 <= effective_qubits <= self.original_num_qubits:
+            raise ValueError("effective_qubits is outside the original circuit")
+
+        encryptor_gates: list[tuple[int, str]] = []
+        encryptor_h_count = 0
 
         while rem > 0:
-            idx = random.randint(0, len(list(self.gate_index.keys())) - 1)
+            available_qubits = (
+                effective_qubits
+                + len(self.additional_qubit_indices)
+                + encryptor_h_count
+            )
+            valid_indices = []
+            for idx, gate in self.gate_index.items():
+                contribution = self.qubit_count[gate] + 1
+                valid_remainder = rem - contribution == 0 or rem - contribution > 1
+                if not valid_remainder:
+                    continue
+
+                if gate == "H":
+                    h_available = (
+                        not self._non_h_obfuscation_applied
+                        and len(self.additional_qubit_indices) + encryptor_h_count
+                        < max_additional_qubits
+                    )
+                    if h_available:
+                        valid_indices.append(idx)
+                elif self.qubit_count[gate] <= available_qubits:
+                    valid_indices.append(idx)
+
+            if not valid_indices:
+                raise ValueError(
+                    f"Cannot construct an encryption key with remaining size {rem}"
+                )
+
+            idx = random.choice(valid_indices)
             gate = self.gate_index[idx]
-            contr = self.qubit_count[gate] + 1
+            encryptor_gates.append((idx, gate))
+            if gate == "H":
+                encryptor_h_count += 1
+            rem -= self.qubit_count[gate] + 1
 
-            if (rem - contr == 0 or rem - contr > 1) and contr - 1 <= effective_qubits:
-                encryptor: list[int | str] = ["@"]
-                encryptor.append(idx)
-                encryptor.append("#")
+        key_entries: list[str] = []
 
-                qubits = random.sample(range(effective_qubits), contr - 1)
-                self.gate_mappings[gate](*qubits)
-                for qubit in qubits:
-                    encryptor.append(qubit)
-                    encryptor.append("|")
+        # H gates prepare fresh auxiliaries before any reversible obfuscation.
+        for idx, gate in encryptor_gates:
+            if gate != "H":
+                continue
+            qubit = self.qc.num_qubits
+            register = QuantumRegister(
+                1, f"obf_aux_{len(self.additional_qubit_indices)}"
+            )
+            self.qc.add_register(register)
+            self.additional_qubit_indices.add(qubit)
+            self.gate_mappings[gate](qubit)
+            key_entries.append(f"{idx}#{qubit}")
 
-                if len(encryptor):
-                    encryptor.pop()
-                # encryptor.extend(qubits)
-                key.append(encryptor)
-                rem -= contr
+        eligible_qubits = list(range(effective_qubits)) + sorted(
+            self.additional_qubit_indices
+        )
+        for idx, gate in encryptor_gates:
+            if gate == "H":
+                continue
+            qubits = random.sample(eligible_qubits, self.qubit_count[gate])
+            self.gate_mappings[gate](*qubits)
+            key_entries.append(f"{idx}#{'|'.join(map(str, qubits))}")
+            self._non_h_obfuscation_applied = True
 
-        flattened_list = list(map(lambda x: str(x), chain.from_iterable(key)))
-        return "".join(flattened_list[1:])
+        return "@".join(key_entries)
 
-    def decrypt(self, key: str, incorrect_measure: str, effective_qubits: int = -1):
+    def decrypt(
+        self, key: str, incorrect_measure: str, effective_qubits: int = -1
+    ) -> tuple[str, set[int]]:
         deque = Deque()
-        measurement = [int(x) for x in incorrect_measure]
-
-        n = (
-            effective_qubits if effective_qubits != -1 else len(measurement)
-        )  # Use measurement length if unset
+        normalized_measure = incorrect_measure.replace(" ", "")
+        measurement = [int(x) for x in normalized_measure]
 
         if len(measurement) == 0:
             raise ValueError("Not a valid measurement result!")
 
+        key_auxiliary_indices: set[int] = set()
         for item in key.split("@"):
             index, qubits = item.split("#")
             qubits = tuple(map(lambda x: int(x), qubits.split("|")))
 
             gate_idx = int(index)
             if gate_idx not in self.gate_index:
-                raise ValueError(f"Invalid key {key}. Value at index {gate_idx+1} is invalid!")
+                raise ValueError(
+                    f"Invalid key {key}. Value at index {gate_idx+1} is invalid!"
+                )
 
             gate = self.gate_index[gate_idx]
+            if gate == "H":
+                key_auxiliary_indices.update(qubits)
             deque.push_back((gate, qubits))
+
+        auxiliary_indices = self.additional_qubit_indices | key_auxiliary_indices
+        if self._last_measured_qubits is not None:
+            measured_qubits = self._last_measured_qubits
+        else:
+            original_width = (
+                self.original_num_qubits if effective_qubits == -1 else effective_qubits
+            )
+            measured_qubits = list(range(original_width)) + sorted(auxiliary_indices)
+
+        if len(measured_qubits) != len(measurement):
+            raise ValueError(
+                "Measurement width does not match the measured circuit qubits"
+            )
+
+        bit_positions = {
+            qubit: len(measured_qubits) - index - 1
+            for index, qubit in enumerate(measured_qubits)
+        }
+        auxiliary_positions = {
+            bit_positions[qubit]
+            for qubit in auxiliary_indices
+            if qubit in bit_positions
+        }
 
         while not deque.empty():
             quantum_gate, qubits = deque.back()
             deque.pop_back()
-            bit_pos = list(map(lambda x: n - x - 1, qubits))
+            bit_pos = [bit_positions[qubit] for qubit in qubits]
 
             # Ensure bit_pos indices are within measurement bounds
             if all(0 <= pos < len(measurement) for pos in bit_pos):
@@ -143,7 +232,7 @@ class QCircuit:
                     bit = bit_pos[0]
                     measurement[bit] ^= 1
 
-        return "".join(list(map(str, measurement)))
+        return "".join(list(map(str, measurement))), auxiliary_positions
 
     def measure(
         self,
@@ -152,18 +241,32 @@ class QCircuit:
         measure_all: bool = True,
     ):
         if measure_all:
+            self._last_measured_qubits = list(range(self.qc.num_qubits))
             self.qc.measure_all(add_bits=add_bits)
         else:
+            requested_qubits = [
+                qubit
+                for qubit in qubits_to_measure
+                if qubit not in self.additional_qubit_indices
+            ]
+            auxiliary_qubits = sorted(self.additional_qubit_indices)
+            measured_qubits = requested_qubits + auxiliary_qubits
+            self._last_measured_qubits = measured_qubits
             if add_bits:
                 # Create a new ClassicalRegister and add it to the circuit
-                cr = ClassicalRegister(len(qubits_to_measure))
+                cr = ClassicalRegister(len(measured_qubits))
                 self.qc.add_register(cr)
                 # Map qubits to the new classical register
                 self.qc.measure(
-                    qubits_to_measure, [cr[i] for i in range(len(qubits_to_measure))]  # type: ignore
+                    measured_qubits, [cr[i] for i in range(len(measured_qubits))]  # type: ignore
                 )
             else:
-                self.qc.measure(qubits_to_measure, qubits_to_measure)
+                self.qc.measure(requested_qubits, requested_qubits)
+                if auxiliary_qubits:
+                    register_name = f"obf_aux_c_{len(self.qc.cregs)}"
+                    cr = ClassicalRegister(len(auxiliary_qubits), register_name)
+                    self.qc.add_register(cr)
+                    self.qc.measure(auxiliary_qubits, cr)
 
     def draw(self, output="mpl", **kwargs):
         if output == "text":
@@ -310,7 +413,7 @@ def execute_grover(
 
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure = qc.decrypt(key, string)
+                decrypted_measure, _ = qc.decrypt(key, string)
                 corrected_res[decrypted_measure] = shots
 
             plot_histogram(
@@ -373,11 +476,12 @@ def execute_bv(tvd_list, dfc_list, solution_sets: list[list[str]] | None = None)
             plt.savefig("pics/bv/original_result.png")
             # plt.show()
 
+            effective_qubits = qc.qc.num_qubits - 1
             qc.qc.barrier()
-            key: str = qc.encrypt(20, effective_qubits=qc.qc.num_qubits - 1)
+            key: str = qc.encrypt(20, effective_qubits=effective_qubits)
             qc.qc.barrier()
             qc.measure(
-                qubits_to_measure=list(range(qc.qc.num_qubits - 1)), measure_all=False
+                qubits_to_measure=list(range(effective_qubits)), measure_all=False
             )
             qc.draw(filename="pics/bv/encrypted_circuit.png", output="mpl", style="bw")
             _, encrypted_res = qc.compile_and_run(shots=20)
@@ -387,8 +491,8 @@ def execute_bv(tvd_list, dfc_list, solution_sets: list[list[str]] | None = None)
             corrected_res = {}
 
             for string, shots in encrypted_res.items():
-                decrypted_measure = qc.decrypt(
-                    key, string, effective_qubits=qc.qc.num_qubits - 1
+                decrypted_measure, _ = qc.decrypt(
+                    key, string, effective_qubits=effective_qubits
                 )
                 corrected_res[decrypted_measure] = shots
 
@@ -494,7 +598,7 @@ def execute_qaoa(
             corrected_res = {}
 
             for string, shots in encrypted_res.items():
-                decrypted_measure = qc.decrypt(key, string)
+                decrypted_measure, _ = qc.decrypt(key, string)
                 corrected_res[decrypted_measure] = shots
 
             with open("decrypted_res.txt", "a") as file:
@@ -595,7 +699,7 @@ def execute_hhl(
 
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure = qc.decrypt(key, string)
+                decrypted_measure, _ = qc.decrypt(key, string)
                 corrected_res[decrypted_measure] = shots
 
             with open(f"decrypted_result_hhl_{iter}.txt", "a") as file:
@@ -714,7 +818,7 @@ def execute_shor(
             # Decrypted result
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure = qc.decrypt(
+                decrypted_measure, _ = qc.decrypt(
                     key, string, effective_qubits=shor_instance.n_count
                 )
                 corrected_res[decrypted_measure] = shots
@@ -748,88 +852,47 @@ def execute_shor(
 
 
 if __name__ == "__main__":
-    grover_solutions = [
-        ["1011000110", "1110000011", "1011111111", "0111101001", "0010010111"],
-        ["1101111110", "0111010010", "0000110101", "0100100010", "0100111100"],
-        ["0111111111", "0111101000", "1100001101", "0011010111", "1000010000"],
-        ["0010100000", "1101111100", "1001110101", "0010101100", "0110110001"],
-        ["1011001101", "1010100001", "1011101100", "1010100111", "0100001110"],
-        ["1110011100", "1000010001", "1101011010", "0010001110", "1010111100"],
-        ["0011101000", "0010100110", "1011100010", "0100010111", "1001011101"],
-        ["1100110100", "0100111101", "1100100001", "0100110011", "1011010010"],
-        ["0101011000", "1000000010", "1011101010", "0010100101", "0110001100"],
-        ["1001100001", "1010111011", "1010000100", "0111000010", "1010110101"],
-    ]
+    import matplotlib.pyplot as plt
+    from qiskit_aer import AerSimulator
 
-    print("Executing Shor's algo")
-    tvd_shor = []
-    dfc_shor = []
-    number_sets = [(15, 7)]
+    qc = QCircuit.from_qasm2("default_qasm.qasm")
+    qc_copy = deepcopy(qc)
+    qc.draw()
 
-    execute_shor(tvd_shor, dfc_shor, number_sets)
+    key = qc_copy.encrypt(key_size=20)
+    qc_copy.qc.draw("mpl")
+    plt.show()
 
-    with open("tvd_shor.txt", "a") as file:
-        file.write(f"{tvd_shor}\n")
+    output_qubits = list(range(qc.original_num_qubits))
+    qc.measure(output_qubits, measure_all=False)
+    qc_copy.measure(output_qubits, measure_all=False)
 
-    with open("dfc_shor.txt", "a") as file:
-        file.write(f"{dfc_shor}\n")
+    sim = AerSimulator()
+    transpiled_original = transpile(qc.qc, sim)
+    transpiled_encrypted = transpile(qc_copy.qc, sim)
 
-    print("Shor's algo done")
+    original_job = sim.run(transpiled_original, shots=1024)
+    encrypted_job = sim.run(transpiled_encrypted, shots=1024)
 
-    print("Executing Grover's algo")
-    tvd_grover = []
-    dfc_grover = []
+    original_meas = original_job.result().get_counts()
+    encrypted_meas = encrypted_job.result().get_counts()
 
-    for i in range(1, 2):
-        execute_grover(tvd_grover, dfc_grover, grover_solutions, iter=i)
+    print(f"Original measure = {original_meas}")
+    print(f"Encrypted measure = {encrypted_meas}")
 
-    with open("tvd_grover.txt", "a") as file:
-        file.write(f"{tvd_grover}")
+    corrected_meas = {}
+    additional_qubits = set()
+    for measurement, shots in encrypted_meas.items():
+        corrected, additional_qubits = qc_copy.decrypt(key, measurement)
+        corrected_meas[corrected] = corrected_meas.get(corrected, 0) + shots
 
-    with open("dfc_grover.txt", "a") as file:
-        file.write(f"{dfc_grover}")
+    print(f"Decrypted measure = {corrected_meas}")
+    print(f"Auxiliary bit positions = {additional_qubits}")
 
-    print("Grover's algo done")
+    from qiskit.visualization import plot_histogram
 
-    print("Executing BV algo")
-    bv_tvd = []
-    bv_dfc = []
+    plot_histogram(original_meas)
+    plot_histogram(encrypted_meas)
+    plot_histogram(corrected_meas)
 
-    for i in range(1, 101):
-        execute_bv(bv_tvd, bv_dfc)
-
-    with open("bv_tvd.txt", "a") as file:
-        file.write(f"{bv_tvd}\n")
-
-    with open("bv_dfc.txt", "a") as file:
-        file.write(f"{bv_dfc}\n")
-
-    print("BV algo done")
-
-    print("Executing QAOA algo")
-    qaoa_tvd = []
-    qaoa_dfc = []
-
-    for i in range(1, 101):
-        execute_qaoa(qaoa_tvd, qaoa_dfc, num_qubits=5, reps=2, idx=i)
-
-    with open("tvd_qaoa.txt", "a") as file:
-        file.write(f"{qaoa_tvd}\n")
-
-    with open("dfc_qaoa.txt", "a") as file:
-        file.write(f"{qaoa_dfc}\n")
-
-    print("QAOA done")
-
-    print("Executing HHL algo")
-    hhl_tvd = []
-    hhl_dfc = []
-    execute_hhl(hhl_tvd, hhl_dfc, generate_circuit=True)
-
-    with open("tvd_hhl.txt", "a") as file:
-        file.write(f"{hhl_tvd}\n")
-
-    with open("dfc_hhl.txt", "a") as file:
-        file.write(f"{hhl_dfc}\n")
-
-    print("HHL done")
+    plt.show()
