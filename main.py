@@ -1,4 +1,5 @@
 from imports import *
+from measurement_helper import MeasurementHelper
 
 
 class QCircuit:
@@ -7,22 +8,8 @@ class QCircuit:
         self.original_num_qubits = self.qc.num_qubits
         self.additional_qubit_indices: set[int] = set()
         self._non_h_obfuscation_applied = False
-        self._last_measured_qubits: list[int] | None = None
-        self.gate_mappings = {
-            "X": self.qc.x,
-            "Y": self.qc.y,
-            "H": self.qc.h,
-            "Z": self.qc.z,
-            "S": self.qc.s,
-            "T": self.qc.t,
-            "I": self.qc.id,
-            "CX": self.qc.cx,
-            "CY": self.qc.cy,
-            "CZ": self.qc.cz,
-            "SWAP": self.qc.swap,
-            "CSWAP": self.qc.cswap,
-            "CCX": self.qc.ccx,
-        }
+        self._measurement_map = MeasurementHelper.terminal_measurement_map(self.qc)
+        self._bind_gate_mappings()
 
         self.gate_index = {
             0: "X",
@@ -42,6 +29,23 @@ class QCircuit:
             "CSWAP": 3,
             "S": 1,
             "H": 1,
+        }
+
+    def _bind_gate_mappings(self):
+        self.gate_mappings = {
+            "X": self.qc.x,
+            "Y": self.qc.y,
+            "H": self.qc.h,
+            "Z": self.qc.z,
+            "S": self.qc.s,
+            "T": self.qc.t,
+            "I": self.qc.id,
+            "CX": self.qc.cx,
+            "CY": self.qc.cy,
+            "CZ": self.qc.cz,
+            "SWAP": self.qc.swap,
+            "CSWAP": self.qc.cswap,
+            "CCX": self.qc.ccx,
         }
 
     @classmethod
@@ -65,19 +69,45 @@ class QCircuit:
         key_size: int,
         effective_qubits: int = -1,
         max_additional_qubits: int = 1,
-    ) -> str:
+    ) -> tuple["QCircuit", str]:
         if max_additional_qubits < 0:
             raise ValueError("max_additional_qubits cannot be negative")
 
         if len(self.additional_qubit_indices) > max_additional_qubits:
             raise ValueError("There are more additional qubits than permitted!")
 
-        rem = key_size
         if effective_qubits == -1:
             effective_qubits = self.original_num_qubits
 
         if not 0 <= effective_qubits <= self.original_num_qubits:
             raise ValueError("effective_qubits is outside the original circuit")
+
+        working_circuit, measurement_snapshot = MeasurementHelper.detach_terminal(
+            self.qc
+        )
+        encrypted = QCircuit(working_circuit)
+        encrypted.original_num_qubits = self.original_num_qubits
+        encrypted.additional_qubit_indices = set(self.additional_qubit_indices)
+        encrypted._non_h_obfuscation_applied = self._non_h_obfuscation_applied
+
+        key = encrypted._apply_encryption(
+            key_size, effective_qubits, max_additional_qubits
+        )
+        encrypted.qc, encrypted._measurement_map = MeasurementHelper.restore_terminal(
+            encrypted.qc,
+            measurement_snapshot,
+            encrypted.additional_qubit_indices,
+        )
+        encrypted._bind_gate_mappings()
+        return encrypted, key
+
+    def _apply_encryption(
+        self,
+        key_size: int,
+        effective_qubits: int,
+        max_additional_qubits: int,
+    ) -> str:
+        rem = key_size
 
         encryptor_gates: list[tuple[int, str]] = []
         encryptor_h_count = 0
@@ -173,100 +203,76 @@ class QCircuit:
             deque.push_back((gate, qubits))
 
         auxiliary_indices = self.additional_qubit_indices | key_auxiliary_indices
-        if self._last_measured_qubits is not None:
-            measured_qubits = self._last_measured_qubits
-        else:
-            original_width = (
-                self.original_num_qubits if effective_qubits == -1 else effective_qubits
-            )
-            measured_qubits = list(range(original_width)) + sorted(auxiliary_indices)
-
-        if len(measured_qubits) != len(measurement):
+        self._measurement_map = MeasurementHelper.terminal_measurement_map(self.qc)
+        if len(measurement) != self.qc.num_clbits:
             raise ValueError(
-                "Measurement width does not match the measured circuit qubits"
+                "Measurement width does not match the circuit's classical bits"
             )
 
         bit_positions = {
-            qubit: len(measured_qubits) - index - 1
-            for index, qubit in enumerate(measured_qubits)
+            qubit: tuple(len(measurement) - clbit - 1 for clbit in clbits)
+            for qubit, clbits in self._measurement_map.items()
         }
         auxiliary_positions = {
-            bit_positions[qubit]
+            position
             for qubit in auxiliary_indices
-            if qubit in bit_positions
+            for position in bit_positions.get(qubit, ())
+        }
+        logical_measurement = {
+            qubit: measurement[positions[0]]
+            for qubit, positions in bit_positions.items()
         }
 
         while not deque.empty():
             quantum_gate, qubits = deque.back()
             deque.pop_back()
-            bit_pos = [bit_positions[qubit] for qubit in qubits]
 
-            # Ensure bit_pos indices are within measurement bounds
-            if all(0 <= pos < len(measurement) for pos in bit_pos):
-                if quantum_gate == "CX":
-                    ctrl, target = bit_pos
-                    measurement[target] = measurement[target] ^ measurement[ctrl]
+            if quantum_gate in {"H", "S"}:
+                continue
+            if any(qubit not in logical_measurement for qubit in qubits):
+                raise ValueError(
+                    f"Obfuscated qubits {qubits} do not all have terminal measurements"
+                )
 
-                elif quantum_gate == "CCX":
-                    c1, c2, t = bit_pos
-                    measurement[t] = (measurement[c1] & measurement[c2]) ^ measurement[
-                        t
-                    ]
+            if quantum_gate == "CX":
+                ctrl, target = qubits
+                logical_measurement[target] ^= logical_measurement[ctrl]
 
-                elif quantum_gate == "SWAP":
-                    bit1, bit2 = bit_pos
-                    measurement[bit2], measurement[bit1] = (
-                        measurement[bit1],
-                        measurement[bit2],
+            elif quantum_gate == "CCX":
+                c1, c2, target = qubits
+                logical_measurement[target] ^= (
+                    logical_measurement[c1] & logical_measurement[c2]
+                )
+
+            elif quantum_gate == "SWAP":
+                bit1, bit2 = qubits
+                logical_measurement[bit2], logical_measurement[bit1] = (
+                    logical_measurement[bit1],
+                    logical_measurement[bit2],
+                )
+
+            elif quantum_gate == "CSWAP":
+                ctrl, bit1, bit2 = qubits
+                if logical_measurement[ctrl] == 1:
+                    logical_measurement[bit2], logical_measurement[bit1] = (
+                        logical_measurement[bit1],
+                        logical_measurement[bit2],
                     )
 
-                elif quantum_gate == "CSWAP":
-                    ctrl, bit1, bit2 = bit_pos
-                    if measurement[ctrl] == 1:
-                        measurement[bit2], measurement[bit1] = (
-                            measurement[bit1],
-                            measurement[bit2],
-                        )
+            elif quantum_gate == "X":
+                logical_measurement[qubits[0]] ^= 1
 
-                elif quantum_gate == "X":
-                    bit = bit_pos[0]
-                    measurement[bit] ^= 1
+        for qubit, value in logical_measurement.items():
+            for position in bit_positions[qubit]:
+                measurement[position] = value
 
         return "".join(list(map(str, measurement))), auxiliary_positions
 
-    def measure(
-        self,
-        qubits_to_measure: list[int],
-        add_bits: bool = False,
-        measure_all: bool = True,
-    ):
-        if measure_all:
-            self._last_measured_qubits = list(range(self.qc.num_qubits))
-            self.qc.measure_all(add_bits=add_bits)
-        else:
-            requested_qubits = [
-                qubit
-                for qubit in qubits_to_measure
-                if qubit not in self.additional_qubit_indices
-            ]
-            auxiliary_qubits = sorted(self.additional_qubit_indices)
-            measured_qubits = requested_qubits + auxiliary_qubits
-            self._last_measured_qubits = measured_qubits
-            if add_bits:
-                # Create a new ClassicalRegister and add it to the circuit
-                cr = ClassicalRegister(len(measured_qubits))
-                self.qc.add_register(cr)
-                # Map qubits to the new classical register
-                self.qc.measure(
-                    measured_qubits, [cr[i] for i in range(len(measured_qubits))]  # type: ignore
-                )
-            else:
-                self.qc.measure(requested_qubits, requested_qubits)
-                if auxiliary_qubits:
-                    register_name = f"obf_aux_c_{len(self.qc.cregs)}"
-                    cr = ClassicalRegister(len(auxiliary_qubits), register_name)
-                    self.qc.add_register(cr)
-                    self.qc.measure(auxiliary_qubits, cr)
+    def measure(self, qubits_to_measure: list[int] | None = None):
+        self.qc, self._measurement_map = MeasurementHelper.append_measurements(
+            self.qc, qubits_to_measure
+        )
+        self._bind_gate_mappings()
 
     def draw(self, output="mpl", **kwargs):
         if output == "text":
@@ -379,9 +385,7 @@ def execute_grover(
             qc = QCircuit.from_qasm3(os.path.join(qasm_folder_path, file))
             qc_copy = deepcopy(qc)
 
-            qc_copy.measure(
-                qubits_to_measure=list(range(qc_copy.qc.num_qubits)), add_bits=True
-            )
+            qc_copy.measure(list(range(qc_copy.qc.num_qubits)))
             qc_copy.draw(
                 filename=f"pics/grover/original_circuit_{iter}.png", output="mpl"
             )
@@ -393,10 +397,11 @@ def execute_grover(
             )
             print(f"Original result = {original_res}")
 
-            key: str = qc.encrypt(key_size)
+            qc, key = qc.encrypt(key_size)
 
             qc.measure(
-                qubits_to_measure=list(range(qc_copy.qc.num_qubits)), add_bits=True
+                list(range(qc_copy.qc.num_qubits))
+                + sorted(qc.additional_qubit_indices)
             )
             qc.draw(
                 filename=f"pics/grover/encrypted_circuit_{iter}.png",
@@ -463,9 +468,7 @@ def execute_bv(tvd_list, dfc_list, solution_sets: list[list[str]] | None = None)
             qc = QCircuit.from_qasm2(os.path.join(qasm_folder_path, file))
             qc_copy = deepcopy(qc)
 
-            qc_copy.measure(
-                qubits_to_measure=list(range(qc.qc.num_qubits - 1)), measure_all=False
-            )
+            qc_copy.measure(list(range(qc.qc.num_qubits - 1)))
             qc_copy.draw(filename="pics/bv/original_circuit.png")
             _, res_orig = qc_copy.compile_and_run(shots=1024)
             plot_histogram(
@@ -478,10 +481,10 @@ def execute_bv(tvd_list, dfc_list, solution_sets: list[list[str]] | None = None)
 
             effective_qubits = qc.qc.num_qubits - 1
             qc.qc.barrier()
-            key: str = qc.encrypt(20, effective_qubits=effective_qubits)
+            qc, key = qc.encrypt(20, effective_qubits=effective_qubits)
             qc.qc.barrier()
             qc.measure(
-                qubits_to_measure=list(range(effective_qubits)), measure_all=False
+                list(range(effective_qubits)) + sorted(qc.additional_qubit_indices)
             )
             qc.draw(filename="pics/bv/encrypted_circuit.png", output="mpl", style="bw")
             _, encrypted_res = qc.compile_and_run(shots=20)
@@ -543,9 +546,7 @@ def execute_qaoa(
 
             SHOTS = 1024
             if idx == 1:
-                qc.measure(
-                    qubits_to_measure=list(range(qc.qc.num_qubits)), add_bits=True
-                )
+                qc.measure(list(range(qc.qc.num_qubits)))
                 qc.draw(
                     filename="pics/qaoa/original_circuit.png", output="mpl", style="bw"
                 )
@@ -562,9 +563,10 @@ def execute_qaoa(
                 )
                 plt.savefig("pics/qaoa/original_result.png")
 
-            key: str = qc_copy.encrypt(20)
+            qc_copy, key = qc_copy.encrypt(20)
             qc_copy.measure(
-                qubits_to_measure=list(range(qc.qc.num_qubits)), add_bits=True
+                list(range(qc.qc.num_qubits))
+                + sorted(qc_copy.additional_qubit_indices)
             )
             qc_copy.draw(
                 filename=f"pics/qaoa/encrypted_circuit_{idx}.png",
@@ -598,7 +600,7 @@ def execute_qaoa(
             corrected_res = {}
 
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc.decrypt(key, string)
+                decrypted_measure, _ = qc_copy.decrypt(key, string)
                 corrected_res[decrypted_measure] = shots
 
             with open("decrypted_res.txt", "a") as file:
@@ -662,11 +664,7 @@ def execute_hhl(
             qc = QCircuit.from_qasm3(os.path.join(qasm_folder_path, file))
             qc_copy = deepcopy(qc)
 
-            qc.measure(
-                qubits_to_measure=list(range(qc.qc.num_qubits)),
-                measure_all=True,
-                add_bits=True,
-            )
+            qc.measure(list(range(qc.qc.num_qubits)))
             qc.draw(output="mpl", filename=f"pics/hhl/original_circuit_{iter}.png")
             _, res = qc.compile_and_run(shots=shots)
 
@@ -678,11 +676,10 @@ def execute_hhl(
             plt.close("all")
             # plt.show()
 
-            key = qc_copy.encrypt(key_size=20)
+            qc_copy, key = qc_copy.encrypt(key_size=20)
             qc_copy.measure(
-                qubits_to_measure=list(range(qc_copy.qc.num_qubits)),
-                measure_all=True,
-                add_bits=True,
+                list(range(qc.qc.num_qubits))
+                + sorted(qc_copy.additional_qubit_indices)
             )
 
             qc_copy.draw(
@@ -699,7 +696,7 @@ def execute_hhl(
 
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc.decrypt(key, string)
+                decrypted_measure, _ = qc_copy.decrypt(key, string)
                 corrected_res[decrypted_measure] = shots
 
             with open(f"decrypted_result_hhl_{iter}.txt", "a") as file:
@@ -763,9 +760,7 @@ def execute_shor(
 
             # Original circuit execution
             qc_copy.qc.add_register(ClassicalRegister(shor_instance.n_count, "c"))
-            qc_copy.measure(
-                qubits_to_measure=list(range(shor_instance.n_count)), measure_all=False
-            )
+            qc_copy.measure(list(range(shor_instance.n_count)))
             qc_copy.draw(
                 filename=f"pics/shor/original_circuit_{iter}.png",
                 output="mpl",
@@ -783,10 +778,13 @@ def execute_shor(
                 file.write(f"{iter}). {res_orig}\n")
 
             # Encrypted circuit execution
-            key = qc.encrypt(key_size, effective_qubits=shor_instance.n_count)
+            qc, key = qc.encrypt(
+                key_size, effective_qubits=shor_instance.n_count
+            )
             qc.qc.add_register(ClassicalRegister(shor_instance.n_count, "c"))
             qc.measure(
-                qubits_to_measure=list(range(shor_instance.n_count)), measure_all=False
+                list(range(shor_instance.n_count))
+                + sorted(qc.additional_qubit_indices)
             )
             qc.draw(
                 filename=f"pics/shor/encrypted_circuit_{iter}.png",
@@ -856,16 +854,15 @@ if __name__ == "__main__":
     from qiskit_aer import AerSimulator
 
     qc = QCircuit.from_qasm2("default_qasm.qasm")
-    qc_copy = deepcopy(qc)
     qc.draw()
 
-    key = qc_copy.encrypt(key_size=20)
+    qc_copy, key = qc.encrypt(key_size=20)
     qc_copy.qc.draw("mpl")
     plt.show()
 
     output_qubits = list(range(qc.original_num_qubits))
-    qc.measure(output_qubits, measure_all=False)
-    qc_copy.measure(output_qubits, measure_all=False)
+    qc.measure(output_qubits)
+    qc_copy.measure(output_qubits + sorted(qc_copy.additional_qubit_indices))
 
     sim = AerSimulator()
     transpiled_original = transpile(qc.qc, sim)

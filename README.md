@@ -8,6 +8,14 @@ The technique is aimed at protecting quantum circuits from adversaries. The sche
 
 Hadamard gates are supported through auxiliary qubits. `QCircuit.encrypt()` accepts a `max_additional_qubits` parameter with a default of `1`. Each selected Hadamard creates and prepares one auxiliary qubit, and all Hadamards are placed before the remaining obfuscation gates. The subsequent X, CX, SWAP, CCX, CSWAP, and S gates may use both the effective original qubits and the auxiliaries.
 
+Encryption leaves the source circuit unchanged and returns an encrypted copy with its key:
+
+```python
+encrypted_circuit, key = circuit.encrypt(key_size=20)
+```
+
+Terminal measurements and barriers are temporarily detached during encryption and restored afterward. Mid-circuit measurements and classical controls remain in place. Terminal-only classical registers are replaced by one consolidated register containing the original outputs and auxiliary qubits in physical-qubit order; mixed-use registers are retained. Calling `measure()` with a qubit list adds exactly those still-unmeasured qubits and rebuilds the consolidated register, while calling it without a list adds every remaining qubit.
+
 `QCircuit.decrypt()` returns `(decrypted_bitstring, auxiliary_positions)`. The decrypted bitstring retains the auxiliary measurements, while `auxiliary_positions` contains their zero-based positions in that string so callers can remove them when only the original output is needed.
 
 # Implementation details
