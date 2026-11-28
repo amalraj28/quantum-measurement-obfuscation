@@ -212,20 +212,24 @@ class HadamardObfuscationTests(unittest.TestCase):
         encrypted.original_num_qubits = 1
         encrypted.additional_qubit_indices.add(1)
 
-        decrypted, auxiliary_positions = encrypted.decrypt("6#1@1#1|0", "11")
+        key = "6#1@1#1|0"
+        decrypted, auxiliary_positions = encrypted.decrypt_with_auxiliaries(key, "1 1")
 
         self.assertEqual(decrypted, "10")
         self.assertEqual(auxiliary_positions, {0})
+        self.assertEqual(encrypted.decrypt(key, "1 1"), "0")
+        self.assertEqual(encrypted.decrypt(key, "00"), "0")
 
     def test_legacy_key_returns_no_auxiliary_positions(self):
         circuit = QuantumCircuit(2, 2)
         circuit.measure([0, 1], [0, 1])
         source = QCircuit(circuit)
 
-        decrypted, auxiliary_positions = source.decrypt("0#0", "10")
+        decrypted, auxiliary_positions = source.decrypt_with_auxiliaries("0#0", "10")
 
         self.assertEqual(decrypted, "11")
         self.assertEqual(auxiliary_positions, set())
+        self.assertEqual(source.decrypt("0#0", "10"), decrypted)
 
     def test_decrypt_updates_duplicate_terminal_measurements(self):
         circuit = QuantumCircuit(1, 2)
@@ -233,7 +237,7 @@ class HadamardObfuscationTests(unittest.TestCase):
         circuit.measure(0, 1)
         source = QCircuit(circuit)
 
-        decrypted, _ = source.decrypt("0#0", "00")
+        decrypted = source.decrypt("0#0", "00")
 
         self.assertEqual(decrypted, "11")
 

@@ -16,7 +16,7 @@ encrypted_circuit, key = circuit.encrypt(key_size=20)
 
 Terminal measurements and barriers are temporarily detached during encryption and restored afterward. Mid-circuit measurements and classical controls remain in place. Terminal-only classical registers are replaced by one consolidated register containing the original outputs and auxiliary qubits in physical-qubit order; mixed-use registers are retained. Calling `measure()` with a qubit list adds exactly those still-unmeasured qubits and rebuilds the consolidated register, while calling it without a list adds every remaining qubit.
 
-`QCircuit.decrypt()` returns `(decrypted_bitstring, auxiliary_positions)`. The decrypted bitstring retains the auxiliary measurements, while `auxiliary_positions` contains their zero-based positions in that string so callers can remove them when only the original output is needed.
+`QCircuit.decrypt()` returns the recovered bitstring with auxiliary measurements removed. Use `QCircuit.decrypt_with_auxiliaries()` to get the full recovered bitstring and the zero-based positions of its auxiliary bits.
 
 # Implementation details
 

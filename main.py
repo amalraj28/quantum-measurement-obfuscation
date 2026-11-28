@@ -177,7 +177,23 @@ class QCircuit:
         return "@".join(key_entries)
 
     def decrypt(
-        self, key: str, incorrect_measure: str, effective_qubits: int = -1
+        self,
+        key: str,
+        incorrect_measure: str,
+    ) -> str:
+        full, positions = self.decrypt_with_auxiliaries(key, incorrect_measure)
+        return self._without_auxiliaries(full, positions)
+
+    @staticmethod
+    def _without_auxiliaries(bitstring: str, positions: set[int]) -> str:
+        return "".join(
+            bit for index, bit in enumerate(bitstring) if index not in positions
+        )
+
+    def decrypt_with_auxiliaries(
+        self,
+        key: str,
+        incorrect_measure: str,
     ) -> tuple[str, set[int]]:
         deque = Deque()
         normalized_measure = incorrect_measure.replace(" ", "")
@@ -400,8 +416,7 @@ def execute_grover(
             qc, key = qc.encrypt(key_size)
 
             qc.measure(
-                list(range(qc_copy.qc.num_qubits))
-                + sorted(qc.additional_qubit_indices)
+                list(range(qc_copy.qc.num_qubits)) + sorted(qc.additional_qubit_indices)
             )
             qc.draw(
                 filename=f"pics/grover/encrypted_circuit_{iter}.png",
@@ -418,8 +433,10 @@ def execute_grover(
 
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc.decrypt(key, string)
-                corrected_res[decrypted_measure] = shots
+                decrypted_measure = qc.decrypt(key, string)
+                corrected_res[decrypted_measure] = (
+                    corrected_res.get(decrypted_measure, 0) + shots
+                )
 
             plot_histogram(
                 corrected_res,
@@ -494,10 +511,13 @@ def execute_bv(tvd_list, dfc_list, solution_sets: list[list[str]] | None = None)
             corrected_res = {}
 
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc.decrypt(
-                    key, string, effective_qubits=effective_qubits
+                decrypted_measure = qc.decrypt(
+                    key,
+                    string,
                 )
-                corrected_res[decrypted_measure] = shots
+                corrected_res[decrypted_measure] = (
+                    corrected_res.get(decrypted_measure, 0) + shots
+                )
 
             plot_histogram(corrected_res, title="Marked state after decryption")
             plt.savefig("pics/bv/decrypted_result.png")
@@ -565,8 +585,7 @@ def execute_qaoa(
 
             qc_copy, key = qc_copy.encrypt(20)
             qc_copy.measure(
-                list(range(qc.qc.num_qubits))
-                + sorted(qc_copy.additional_qubit_indices)
+                list(range(qc.qc.num_qubits)) + sorted(qc_copy.additional_qubit_indices)
             )
             qc_copy.draw(
                 filename=f"pics/qaoa/encrypted_circuit_{idx}.png",
@@ -600,8 +619,10 @@ def execute_qaoa(
             corrected_res = {}
 
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc_copy.decrypt(key, string)
-                corrected_res[decrypted_measure] = shots
+                decrypted_measure = qc_copy.decrypt(key, string)
+                corrected_res[decrypted_measure] = (
+                    corrected_res.get(decrypted_measure, 0) + shots
+                )
 
             with open("decrypted_res.txt", "a") as file:
                 file.write(f"{idx}). {corrected_res}\n")
@@ -678,8 +699,7 @@ def execute_hhl(
 
             qc_copy, key = qc_copy.encrypt(key_size=20)
             qc_copy.measure(
-                list(range(qc.qc.num_qubits))
-                + sorted(qc_copy.additional_qubit_indices)
+                list(range(qc.qc.num_qubits)) + sorted(qc_copy.additional_qubit_indices)
             )
 
             qc_copy.draw(
@@ -696,8 +716,10 @@ def execute_hhl(
 
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc_copy.decrypt(key, string)
-                corrected_res[decrypted_measure] = shots
+                decrypted_measure = qc_copy.decrypt(key, string)
+                corrected_res[decrypted_measure] = (
+                    corrected_res.get(decrypted_measure, 0) + shots
+                )
 
             with open(f"decrypted_result_hhl_{iter}.txt", "a") as file:
                 file.write(f"{corrected_res}\n")
@@ -778,13 +800,10 @@ def execute_shor(
                 file.write(f"{iter}). {res_orig}\n")
 
             # Encrypted circuit execution
-            qc, key = qc.encrypt(
-                key_size, effective_qubits=shor_instance.n_count
-            )
+            qc, key = qc.encrypt(key_size, effective_qubits=shor_instance.n_count)
             qc.qc.add_register(ClassicalRegister(shor_instance.n_count, "c"))
             qc.measure(
-                list(range(shor_instance.n_count))
-                + sorted(qc.additional_qubit_indices)
+                list(range(shor_instance.n_count)) + sorted(qc.additional_qubit_indices)
             )
             qc.draw(
                 filename=f"pics/shor/encrypted_circuit_{iter}.png",
@@ -816,10 +835,13 @@ def execute_shor(
             # Decrypted result
             corrected_res = {}
             for string, shots in encrypted_res.items():
-                decrypted_measure, _ = qc.decrypt(
-                    key, string, effective_qubits=shor_instance.n_count
+                decrypted_measure = qc.decrypt(
+                    key,
+                    string,
                 )
-                corrected_res[decrypted_measure] = shots
+                corrected_res[decrypted_measure] = (
+                    corrected_res.get(decrypted_measure, 0) + shots
+                )
             plot_histogram(
                 corrected_res, title="Decrypted measurement", color=["black", "white"]
             )
@@ -878,12 +900,18 @@ if __name__ == "__main__":
     print(f"Encrypted measure = {encrypted_meas}")
 
     corrected_meas = {}
+    actual_meas = {}
     additional_qubits = set()
     for measurement, shots in encrypted_meas.items():
-        corrected, additional_qubits = qc_copy.decrypt(key, measurement)
+        corrected, additional_qubits = qc_copy.decrypt_with_auxiliaries(
+            key, measurement
+        )
         corrected_meas[corrected] = corrected_meas.get(corrected, 0) + shots
+        actual = qc_copy._without_auxiliaries(corrected, additional_qubits)
+        actual_meas[actual] = actual_meas.get(actual, 0) + shots
 
     print(f"Decrypted measure = {corrected_meas}")
+    print(f"Actual decrypted measure = {actual_meas}")
     print(f"Auxiliary bit positions = {additional_qubits}")
 
     from qiskit.visualization import plot_histogram
@@ -891,5 +919,6 @@ if __name__ == "__main__":
     plot_histogram(original_meas)
     plot_histogram(encrypted_meas)
     plot_histogram(corrected_meas)
+    plot_histogram(actual_meas)
 
     plt.show()
