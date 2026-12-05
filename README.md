@@ -1,70 +1,102 @@
-# Quantum encryption, Classical decryption of quantum circuits
+# Quantum measurement obfuscation with classical recovery
 
-This is the codebase of our technique aimed at obfuscating quantum circuits. 
+## Overview
 
-# Background
+Auxiliary qubits are initialized in superposition to split the probabilities of the original measurement outcomes. Classically reversible quantum gates then redistribute the outcomes. The legitimate user uses the secret key to reverse the gates' effects on the bitstrings and marginalize the auxiliary outcomes. Under ideal execution conditions, recovery uses only classical processing.
 
-The technique is aimed at protecting quantum circuits from adversaries. The scheme appends random gates to the original circuit and indexes them to form a key, which is then used to restore the measured output classically.
+## Installation
 
-Hadamard gates are supported through auxiliary qubits. `QCircuit.encrypt()` accepts a `max_additional_qubits` parameter with a default of `1`. Each selected Hadamard creates and prepares one auxiliary qubit, and all Hadamards are placed before the remaining obfuscation gates. The subsequent X, CX, SWAP, CCX, CSWAP, and S gates may use both the effective original qubits and the auxiliaries.
+Use Python 3.14 and uv. The evaluation environment uses Qiskit 2.6.2, Qiskit Aer 0.18.4, MQT Bench 2.4.0, and NumPy 2.5.5.
 
-Encryption leaves the source circuit unchanged and returns an encrypted copy with its key:
-
-```python
-encrypted_circuit, key = circuit.encrypt(key_size=20)
+```bash
+uv python install 3.14
+uv sync --locked
 ```
 
-Terminal measurements and barriers are temporarily detached during encryption and restored afterward. Mid-circuit measurements and classical controls remain in place. Terminal-only classical registers are replaced by one consolidated register containing the original outputs and auxiliary qubits in physical-qubit order; mixed-use registers are retained. Calling `measure()` with a qubit list adds exactly those still-unmeasured qubits and rebuilds the consolidated register, while calling it without a list adds every remaining qubit.
+## Quick Start
 
-`QCircuit.decrypt()` returns the recovered bitstring with auxiliary measurements removed. Use `QCircuit.decrypt_with_auxiliaries()` to get the full recovered bitstring and the zero-based positions of its auxiliary bits.
+```bash
+uv run python example.py
+```
 
-# Implementation details
+The example builds a Bell circuit and prints the original, obfuscated, and recovered counts, along with the recovery total variation distance (TVD). Given a Qiskit circuit with terminal measurements:
 
-The code is written in Python, utilizing [Qiskit](https://www.ibm.com/quantum/qiskit) framework for coding up the quantum circuit. The technique was developed in Python 3.11.3, with Qiskit 1.3.2.
+```python
+from qiskit_aer import AerSimulator
 
-# Implementation setup
+from evaluation.evaluation_utils import run_circuit
+from obfuscation import QCircuit
 
-In order to try out this technique, you can follow the below steps in sequence. 
-1. Ensure that Python is installed on your system (preferably 3.11+).
-2. Ensure that you have the latest version of pip and virtualenv packages.
-3. In your terminal, navigate to the directory where you intend to work on the project
-4. Create a virtual environment (let's call it _my_env_), in the project root, using the command `python -m venv my_env` or `python3 -m venv my_env` as per your OS.
-5. Activate the virtual environment by running either of the below commands in  your terminal:
+encrypted, key = QCircuit(circuit).encrypt(
+    num_encryptor_gates=10, num_additional_qubits=2, seed=2027
+)
+counts = run_circuit(encrypted.qc, AerSimulator(), seed=2027)
+recovered = encrypted.decrypt(key, counts)
+```
 
-   _For windows:_
-   ```
-   my_env/Scripts/activate
-   ```
-   _For Linux/MacOS:_
-   ```
-   source my_env/bin/activate
-   ```
-6. Clone this repository into the project root by running the following command:
-   ```
-   git clone https://github.com/vivekianity/quantum-classical-obfuscation.git
-   ```
-7. Install the required packages using the command:
-   ```
-   pip install -r requirements.txt
-   ```
-8. Run `main.py` file to start executing the program.
+## Repository Structure
 
-# Program structure
+| Path | Purpose |
+|---|---|
+| `obfuscation.py` | Circuit obfuscation, key generation and classical recovery |
+| `measurement_helper.py` | Terminal measurement and classical bit mappings |
+| `example.py` | Example usage of the proposed technique |
+| `attacks/` | Black-box and white-box adversarial recovery |
+| `baselines/` | OpaQue-inspired and Q-MaskCut-inspired implementations |
+| `evaluation/` | Experimental evaluation scripts and metrics |
+| `circuits/` | MQT Bench generators and OpenQASM benchmark circuits |
+| `tests/` | Correctness and adversarial recovery tests |
+| `results/` | Historical experimental results |
+| `results/logs/` | Original experimental logs |
 
-The codebase has been organized into various folders for easy understanding. In the project root, `main.py` is the entry point to the program. The file consists of the _QCircuit_ class, which can be considered as the wrapper class consisting of all the required methods, which includes reading from and writing to QASM files, encryption of QuantumCircuit objects, generation of encryption keys, decryption using the keys, computing TVD and DFC etc. The class allows quantum circuits to be given as inputs via OPENQASM files (both 2.0 and 3.0), as well as manually specifying the required arguments. 
+## Experimental Reproduction
 
-Each technique to be evaluated is written as a function named _execute\_{technique_name}_, such as `execute_shor`, `execute_grover` and so on. The functions are written on the logic that if the solution set is provided as input (such as solutions to be searched by Grover algorithm, or adjacency list needed for graph generation for QAOA algorithms), the QASM file corresponding to that solution is generated and stored in `qasm_files` folder. If the argument is not provided (meaning its default value of `None` will be used), it is implied that the QASM file needed is already available in `qasm_files` folder under the relevant folder name, without which the program would stop execution.
+Run the commands from the repository root. Create the output directory before capturing the structural attack's standard output.
 
-Each algorithm used to test the encryption scheme is present in the `codes` folder, implemented as classes. Any algorithm that is to be tested could also be placed in the `codes` folder. 
+```bash
+mkdir -p results/reproduced
+```
 
-`metrics` folder contains the values of evaluation metrics (TVD and DFC) for the algorithms in `codes` folder.
+| Command | Experiment | Records |
+|---|---|---:|
+| `uv run python -m evaluation.evaluate_ablation` | Parameter sweep, correctness, entropy, and overhead | 2,400 |
+| `(set -o noclobber; uv run python -m evaluation.evaluate_attack.py structural > results/reproduced/structural_attack.log)` | Structural white-box evaluation | 1,440 |
+| `uv run python -m evaluation.evaluate_attack statistical` | Statistical white-box evaluation, compiled and uncompiled | 240 |
+| `uv run python -m evaluation.evaluate_adversarial_ablation.py` | Adversarial comparison of individual components | 360 |
+| `uv run python -m evaluation.evaluate_black_box_attack.py` | Black-box probability spectrum estimation | 1,440 |
+| `uv run python -m evaluation.evaluate_opaque.py` | OpaQue-inspired baseline | 120 |
+| `uv run python -m evaluation.evaluate_qmaskcut.py` | Q-MaskCut-inspired baseline | 120 |
+| `uv run python -m evaluation.evaluate_scalability.py` | Scalability at 8, 12, 16, and 20 original qubits | 120 |
 
-`pics` folder consists of measurement histograms of unobfuscated, encrypted and decrypted results. 
+Statistical mode is the default for `evaluate_attack.py`. New CSVs are written to `results/reproduced/`, which the CSV-producing scripts create as needed. Move an earlier reproduction file before rerunning its experiment. Historical CSV files are in `results/`.
 
-`qasm_files` store the QASM files for the algorithms.
+The evaluations use noiseless Aer and 4,096 shots, with ten trials based on seeds 2027 through 2036. Sampling controls use separate seeded streams. The main evaluation uses equal auxiliary splitting and a 0.7 probability of drawing from the circuit-derived gate pool when eligible gates are available. Client-side compilation uses the basis `rz, sx, x, cx`, optimization level 3, and no coupling map. Aer transpilation is a separate step. Gate counts exclude measurements and barriers.
 
-`dequeue.py` is the custom implementation of doubly-ended queue (deque) data structure. The methods present in `deque` library of `collections` module have been renamed to mirror their functionalities. Deque is needed during decryption.
+In the BV ablation, repeated runs with identical seeds can produce different sampled TVD and entropy values. Transpilation for Aer produced different instruction sequences across processes even when the client-compiled circuit was identical. The historical CSV records are preserved.
 
-# Corrections and/or updates to the code
+The statistical white-box evaluation constructs dense operators on the obfuscated circuit. A single complex double-precision operator uses `16 × 4ⁿ` bytes for `n` qubits, and several arrays can coexist during the search. The scalability evaluation uses circuits with up to 22 qubits after auxiliary placement. Simulating the larger circuits and compiling both circuit variants can take substantially longer than the small benchmarks.
 
-If you feel any missing component or find bug in the code, you can raise an issue under `Issues` tab of GitHub. All code improvements or updates are to be sent as pull requests to this repository.
+## Encryption Key Format
+
+The colon separates the expanded circuit's auxiliary qubit indices from the encryptor operations. The pipe separates auxiliary indices or operands within an operation. Each operation uses a hash between its gate identifier and its operands. The at sign separates operations, which appear in reverse order of application. Either side of the colon can be empty.
+
+| Identifier | Gate | Operand order |
+|---:|---|---|
+| 0 | X | target |
+| 1 | CX | control, target |
+| 2 | SWAP | first, second |
+| 3 | CCX | first control, second control, target |
+| 4 | CSWAP | control, first, second |
+| 5 | S | target |
+
+The decoder also accepts identifier 6 for RZ, a diagonal phase gate with one operand. The experimental encryptor uses identifiers 0 through 5. Phase gates leave computational-basis bit values unchanged.
+
+For example, `2:0#1@1#2|0` marks qubit 2 as auxiliary. Recovery first flips the bit for qubit 1, then flips the bit for qubit 0 if the bit for qubit 2 is one, and finally marginalizes the bit for qubit 2. Qubit indices are translated through the obfuscated circuit's terminal measurement map. Keep the key within the trusted environment.
+
+## Correctness Tests
+
+```bash
+uv run pytest -v
+```
+
+Tests cover exact probabilities and sampled recovery, auxiliary splitting and placement, encryptor gate budgets, partial and reordered measurements, invalid keys, compiled recovery, and structural and statistical white-box helpers.
